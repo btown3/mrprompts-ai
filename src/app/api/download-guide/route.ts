@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Resend } from "resend";
+import { guard, guardRecipient } from "@/lib/guard";
+import { parseEmail } from "@/lib/input";
 
 const resend = new Resend(process.env.RESEND_API_KEY!);
 
@@ -12,17 +14,25 @@ const GUIDE_TITLES: Record<string, string> = {
 };
 
 export async function POST(req: NextRequest) {
-  const { email, guide } = (await req.json()) as {
-    email: string;
-    guide: string;
-  };
+  const refused = await guard(req, "download-guide", 10);
+  if (refused) return refused;
 
-  if (!email || !email.includes("@")) {
+  const body = await req.json().catch(() => null);
+  const email = parseEmail(body?.email);
+  if (!email) {
     return NextResponse.json({ error: "Valid email required." }, { status: 400 });
   }
+  const limited = guardRecipient(email);
+  if (limited) return limited;
 
-  const title = GUIDE_TITLES[guide] || "Your MrPrompts Guide";
-  const downloadUrl = `https://mrprompts.ai/guides/${guide}?access=granted`;
+  // Only known guides go into the link. The enterprise and workshop forms also post here
+  // with names that have no guide page, so those link to the guide list.
+  const guide = typeof body.guide === "string" ? body.guide : "";
+  const known = Object.hasOwn(GUIDE_TITLES, guide);
+  const title = known ? GUIDE_TITLES[guide] : "Your MrPrompts Guide";
+  const downloadUrl = known
+    ? `https://mrprompts.ai/guides/${guide}?access=granted`
+    : "https://mrprompts.ai/guides";
 
   await resend.emails.send({
     from: process.env.EMAIL_FROM || "hello@mrprompts.ai",

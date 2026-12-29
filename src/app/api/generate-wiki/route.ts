@@ -1,11 +1,31 @@
 import { NextRequest } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
+import { guard } from "@/lib/guard";
+import { parseLine } from "@/lib/input";
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
 export const maxDuration = 300;
 
 type Source = { title: string; content: string };
+
+const MAX_TOPIC = 120;
+const MAX_SOURCES = 10;
+const MAX_SOURCE_CHARS = 120_000;
+
+// The wiki builder page sends { title, content }. The knowledge base page sends plain text.
+function parseSources(value: unknown): Source[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item, i): Source => {
+      const source = typeof item === "string" ? { content: item } : item;
+      return {
+        title: parseLine(source?.title, 200) ?? `Untitled ${i + 1}`,
+        content: typeof source?.content === "string" ? source.content.trim() : "",
+      };
+    })
+    .filter((source) => source.content);
+}
 
 type WikiArticle = {
   filename: string;
@@ -42,26 +62,42 @@ function extractJson(text: string): string {
 }
 
 export async function POST(req: NextRequest) {
-  let body: { topic?: string; sources?: Source[] };
+  const refused = await guard(req, "generate-wiki", 5);
+  if (refused) return refused;
+
+  let body: { topic?: unknown; sources?: unknown } | null;
   try {
     body = await req.json();
   } catch {
     return Response.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
-  const { topic, sources } = body;
+  const topic = parseLine(body?.topic, MAX_TOPIC);
+  const sources = parseSources(body?.sources);
 
-  if (!topic?.trim() || !sources?.length) {
+  if (!topic || !sources.length) {
     return Response.json(
-      { error: "Topic and at least one source are required." },
+      { error: `A topic (up to ${MAX_TOPIC} characters) and at least one source are required.` },
       { status: 400 }
+    );
+  }
+  if (sources.length > MAX_SOURCES) {
+    return Response.json(
+      { error: `Use up to ${MAX_SOURCES} sources at a time.` },
+      { status: 400 }
+    );
+  }
+  if (sources.reduce((total, s) => total + s.content.length, 0) > MAX_SOURCE_CHARS) {
+    return Response.json(
+      { error: `Your sources are too long. Keep them under ${MAX_SOURCE_CHARS.toLocaleString("en-US")} characters in total.` },
+      { status: 413 }
     );
   }
 
   const sourcesText = sources
     .map(
       (s, i) =>
-        `--- Source ${i + 1}: ${s.title || `Untitled ${i + 1}`} ---\n${s.content}`
+        `--- Source ${i + 1}: ${s.title} ---\n${s.content}`
     )
     .join("\n\n");
 
@@ -132,7 +168,6 @@ Rules:
         {
           error:
             "Model returned malformed JSON. Try again or simplify your sources.",
-          debug: raw.slice(0, 500),
         },
         { status: 500 }
       );
@@ -151,7 +186,10 @@ Rules:
 
     return Response.json(parsed);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "Unknown error";
-    return Response.json({ error: msg }, { status: 500 });
+    console.error("generate-wiki failed", err);
+    return Response.json(
+      { error: "Generation failed. Please try again." },
+      { status: 500 }
+    );
   }
 }

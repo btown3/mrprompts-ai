@@ -1,30 +1,42 @@
 import { NextRequest, NextResponse } from "next/server";
 import { generateKit } from "@/lib/knowledge-base-kit";
 import { Resend } from "resend";
+import { guard, guardRecipient } from "@/lib/guard";
+import { parseEmail, parseLine } from "@/lib/input";
 
 const resend = new Resend(process.env.RESEND_API_KEY!);
 
 export async function POST(req: NextRequest) {
-  const { topic, email } = (await req.json()) as {
-    topic: string;
-    email: string;
-  };
+  const refused = await guard(req, "download-kit", 10);
+  if (refused) return refused;
 
-  if (!topic?.trim()) {
-    return NextResponse.json({ error: "Topic is required." }, { status: 400 });
+  const body = await req.json().catch(() => null);
+  const topic = parseLine(body?.topic, 120);
+  if (!topic) {
+    return NextResponse.json(
+      { error: "Topic is required (up to 120 characters)." },
+      { status: 400 }
+    );
   }
 
-  // If email provided, send delivery email
-  if (email && email.includes("@")) {
-    const slug = topic.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  // The email is optional. It leaves the topic out, so a stranger cannot use this form to
+  // put their own words in a message from MrPrompts.
+  if (body.email) {
+    const email = parseEmail(body.email);
+    if (!email) {
+      return NextResponse.json({ error: "Valid email required." }, { status: 400 });
+    }
+    const limited = guardRecipient(email);
+    if (limited) return limited;
+
     await resend.emails.send({
       from: process.env.EMAIL_FROM || "hello@mrprompts.ai",
       to: email,
-      subject: `Your Knowledge Base Starter Kit: ${topic}`,
+      subject: "Your Knowledge Base Starter Kit",
       html: `
         <div style="font-family: system-ui, sans-serif; max-width: 480px; margin: 0 auto;">
           <h1 style="font-size: 24px;">Your Knowledge Base Starter Kit is ready.</h1>
-          <p>You downloaded the <strong>${topic}</strong> knowledge base kit from MrPrompts.</p>
+          <p>You downloaded a knowledge base kit from MrPrompts.</p>
           <p>Here's how to get started:</p>
           <ol style="line-height: 1.8;">
             <li>Unzip the download and open the folder</li>
